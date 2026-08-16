@@ -68,6 +68,54 @@ produce the same root, so they can be compared across machines.
 `Compare(a, b)` says what moved between two snapshots — added, removed, and
 changed series — when the roots tell you that something did.
 
+## Inclusion proofs
+
+A published root is only useful to somebody else if they can check one value
+against it without being handed everything.
+
+```go
+snap := s.Snapshot(t)
+proof, _ := snap.Prove("tvl:base:0xabc")     // JSON-serializable
+ok := asof.VerifyProof(proof, observation)   // takes the observation, not the claim
+```
+
+`VerifyProof` requires the observation itself rather than trusting the
+fingerprint inside the proof: a proof that vouches for its own claimed content
+proves nothing.
+
+## Querying
+
+```go
+s.Range(series, from, to, knownAt)  // facts true in [from,to], as known at knownAt
+s.Lag("")                           // how long facts take to arrive
+s.Watermark()                       // latest KnownAt across the store
+s.Stale(now, 6*time.Hour)           // series that stopped updating
+```
+
+Two different time axes are in play, and mixing them up is the hazard this whole
+package exists for: `from`/`to` filter **when facts were true**, `knownAt`
+filters **what had arrived**.
+
+`Lag` is the one to look at before trusting a backtest. If p95 lag is six hours,
+scoring "as of now" is really scoring on data missing its last six hours, and a
+backtest that ignores that will always look better than the live system can.
+
+`Stale` matters because a silently stale feed is worse than a broken one — the
+numbers keep flowing and nothing errors, so it only surfaces when somebody acts
+on data from last Tuesday.
+
+## Compaction
+
+```go
+dropped, err := s.Compact(keepFrom)
+```
+
+Drops what no query at or after `keepFrom` could return — **except** the last
+observation known before the cutoff, which a query exactly at `keepFrom` still
+needs. Without that rule, compaction turns valid historical queries into
+`ErrNotFound`, and the damage shows up as a gap in a replay months later, long
+after the compaction that caused it.
+
 ## Persistence
 
 ```go
@@ -100,10 +148,8 @@ inputs than the original did.
 
 ## Roadmap
 
-- Merkle inclusion proofs (prove one series was in a published root without
-  handing over the snapshot)
 - pluggable sinks (SQLite, object storage)
-- compaction that preserves as-of semantics
+- streaming replay for stores too large to hold in memory
 
 ## License
 

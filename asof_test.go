@@ -1,6 +1,7 @@
 package asof
 
 import (
+	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -342,4 +343,18 @@ func TestSinkErrorsPropagate(t *testing.T) {
 		t.Fatal("failed append must not be recorded in memory")
 	}
 	_ = os.Remove("unused")
+}
+
+// jsonRoundTrip marshals and unmarshals a proof, which is the only way one is
+// ever actually used: built here, checked somewhere else.
+func jsonRoundTrip(p Proof) (Proof, error) {
+	b, err := json.Marshal(p)
+	if err != nil {
+		return Proof{}, err
+	}
+	var out Proof
+	if err := json.Unmarshal(b, &out); err != nil {
+		return Proof{}, err
+	}
+	return out, nil
 }

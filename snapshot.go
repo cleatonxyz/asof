@@ -1,10 +1,12 @@
 package asof
 
 import (
-	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"sort"
 	"time"
+
+	"github.com/cleatonxyz/asof/internal/merkle"
 )
 
 // Snapshot is the set of values a series held as of one instant, plus a root
@@ -37,49 +39,77 @@ func (s *Store) Snapshot(t time.Time) Snapshot {
 
 // rootOf builds a Merkle root over the observations, ordered by series name.
 //
-// A plain hash of the concatenation would do for detecting change, but a tree
-// lets a single series be proved a member of a published snapshot without
-// handing over the entire snapshot.
+// A plain hash of the concatenation would detect change just as well, but a
+// tree lets one series be proved a member of a published snapshot without
+// handing over the whole snapshot.
 func rootOf(values map[string]Observation) string {
-	if len(values) == 0 {
-		return hex.EncodeToString(sha256.New().Sum(nil))
-	}
-	names := make([]string, 0, len(values))
-	for k := range values {
-		names = append(names, k)
-	}
-	sort.Strings(names)
+	return merkle.Root(leavesOf(values))
+}
 
-	level := make([][]byte, 0, len(names))
-	for _, n := range names {
-		// Leaves are domain-separated so a leaf hash can never be replayed as
-		// an internal node hash.
-		h := sha256.New()
-		h.Write([]byte{0x00})
-		h.Write([]byte(n))
-		h.Write([]byte{0x00})
-		h.Write([]byte(values[n].Fingerprint()))
-		level = append(level, h.Sum(nil))
+func leavesOf(values map[string]Observation) []merkle.Leaf {
+	out := make([]merkle.Leaf, 0, len(values))
+	for name, o := range values {
+		out = append(out, merkle.Leaf{Key: name, Value: o.Fingerprint()})
 	}
+	return out
+}
 
-	for len(level) > 1 {
-		next := make([][]byte, 0, (len(level)+1)/2)
-		for i := 0; i < len(level); i += 2 {
-			h := sha256.New()
-			h.Write([]byte{0x01})
-			h.Write(level[i])
-			if i+1 < len(level) {
-				h.Write(level[i+1])
-			} else {
-				// Odd node duplicated. Domain separation on the leaf prefix
-				// keeps this from being confusable with a real pair.
-				h.Write(level[i])
-			}
-			next = append(next, h.Sum(nil))
+// Proof is an inclusion proof for one series in a snapshot.
+type Proof struct {
+	// Series is the proved series name.
+	Series string `json:"series"`
+	// Fingerprint is the observation's content hash.
+	Fingerprint string `json:"fingerprint"`
+	// Root is the snapshot root the proof is against.
+	Root string `json:"root"`
+	// Path is the sibling chain, opaque to callers.
+	Path []ProofStep `json:"path"`
+}
+
+// ProofStep is one hop up the tree.
+type ProofStep struct {
+	Hash  string `json:"hash"`
+	Right bool   `json:"right"`
+}
+
+// Prove builds an inclusion proof for one series.
+//
+// This is what makes a published root useful to somebody else: they can check
+// that the value you claim was in the snapshot really was, without you handing
+// over every other series in it.
+func (s Snapshot) Prove(series string) (Proof, error) {
+	o, ok := s.Values[series]
+	if !ok {
+		return Proof{}, fmt.Errorf("%w: series %q not in snapshot", ErrNotFound, series)
+	}
+	mp, err := merkle.Prove(leavesOf(s.Values), series)
+	if err != nil {
+		return Proof{}, fmt.Errorf("asof: %w", err)
+	}
+	p := Proof{Series: series, Fingerprint: o.Fingerprint(), Root: s.Root}
+	for _, step := range mp.Path {
+		p.Path = append(p.Path, ProofStep{Hash: hex.EncodeToString(step.Hash), Right: step.Right})
+	}
+	return p, nil
+}
+
+// VerifyProof checks a proof against the root it names.
+//
+// It takes the observation rather than trusting the fingerprint in the proof:
+// a proof that vouches for its own claimed content proves nothing.
+func VerifyProof(p Proof, o Observation) bool {
+	if o.Fingerprint() != p.Fingerprint {
+		return false
+	}
+	mp := merkle.Proof{Key: p.Series, Value: p.Fingerprint}
+	for _, step := range p.Path {
+		h, err := hex.DecodeString(step.Hash)
+		if err != nil {
+			return false
 		}
-		level = next
+		mp.Path = append(mp.Path, merkle.Step{Hash: h, Right: step.Right})
 	}
-	return hex.EncodeToString(level[0])
+	return merkle.Verify(mp, p.Root)
 }
 
 // Diff reports how two snapshots differ. Comparing roots says whether anything
